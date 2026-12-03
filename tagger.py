@@ -47,6 +47,8 @@ SYSTEM_PROMPT = """\
 - サイト名・媒体名（例: Speaker Deck, note）はタグにしない
 - 括弧・中黒などの記号を含むタグは作らない
 - カンマ（,）区切りの1行だけで返す。JSON・コードブロック・箇条書き・説明文は禁止
+- 「ブックマークのタイトル」と「ページのタイトル」の両方があるときは、ブックマークのタイトルを優先する
+  （ページ側は、サイト共通の文言になっていることがあるため）
 - 情報が乏しいときは、確実に言えるタグだけを返す（推測で固有名詞を作らない）
 
 例:
@@ -89,14 +91,17 @@ def get_untagged_bookmarks(
     page: int = 0,
     per_page: int = 50,
     include_tagged: bool = False,
+    search_text: str = "",
 ):
     """タグなしブックマークを取得する。(collection_id=0 → 全コレクション)
 
     include_tagged=True の場合は絞り込まず、タグ付き済みも含めて取得する。
+    search_text を指定すると、Raindrop の検索（タイトル・URL・概要など）でさらに絞り込む。
     """
     params = {"perpage": per_page, "page": page}
-    if not include_tagged:
-        params["search"] = "notag:true"
+    terms = ([] if include_tagged else ["notag:true"]) + ([search_text] if search_text else [])
+    if terms:
+        params["search"] = " ".join(terms)
     resp = requests.get(
         f"https://api.raindrop.io/rest/v1/raindrops/{collection_id}",
         params=params,
@@ -316,8 +321,36 @@ def fetch_page_content(url: str) -> tuple[str, str, str, str]:
         return "", "", "", f"取得失敗（{type(e).__name__}）"
 
 
-_MIN_BODY_LEN = 100
+# これより短い本文・概要は、ログイン案内などサイト共通の文言であることが多いので使わない
+_MIN_BODY_LEN = 200
 _MIN_DESC_LEN = 40
+# 本文も概要も使えないとき、保存済みタイトルだけでタグ付けするための最小の長さ
+_MIN_TITLE_LEN = 10
+
+_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_TITLE_SEP_RE = re.compile(r"\s+[-|–—]\s+|\s*[｜|]\s*")
+_GENERIC_LABELS = {"www", "com", "net", "org", "co", "jp", "ne", "or", "go", "ac", "io", "app", "dev"}
+
+
+def clean_title(title: str, domain: str = "") -> str:
+    """見えない文字を除き、タイトルからサイト名の部分（例: 「Gemini - 」「｜ITmedia」）を取り除く。"""
+    t = _INVISIBLE_RE.sub("", title or "").strip()
+    labels = [
+        l for l in re.split(r"[.\-]", domain.casefold())
+        if len(l) >= 4 and l not in _GENERIC_LABELS
+    ]
+    segs = [x.strip() for x in _TITLE_SEP_RE.split(t) if x.strip()]
+    if not labels or len(segs) < 2:
+        return t
+    kept = [
+        x for x in segs
+        if not any(
+            (len(l) >= 5 and l in x.casefold().replace(" ", "")) or x.casefold() == l
+            for l in labels
+        )
+    ]
+    # サイト名だけに見える場合も、内容が失われないよう最も長い部分は残す
+    return " - ".join(kept) if kept else max(segs, key=len)
 
 
 def is_informative(description: str, body: str) -> bool:
@@ -338,11 +371,19 @@ def generate_tags(
     model: str = DEFAULT_MODEL,
     vocabulary: list[str] | None = None,
     domain: str = "",
+    page_title: str = "",
 ) -> list[str]:
-    """Claude API を使ってタグを生成する。システムプロンプトをキャッシュ。"""
+    """Claude API を使ってタグを生成する。システムプロンプトをキャッシュ。
+
+    title は Raindrop に保存されているタイトル、page_title は取得したページ自身のタイトル。
+    """
     parts = []
-    if title:
-        parts.append(f"タイトル: {title}")
+    norm = lambda x: x.casefold().replace(" ", "")
+    if title and page_title and norm(title) != norm(page_title):
+        parts.append(f"ブックマークのタイトル: {title}")
+        parts.append(f"ページのタイトル: {page_title}")
+    elif title or page_title:
+        parts.append(f"タイトル: {title or page_title}")
     parts.append(f"URL: {url}")
     if description:
         parts.append(f"概要: {description}")
@@ -438,6 +479,11 @@ def main() -> None:
         help=f"ページを取得できなかったブックマークに付けるタグ（空文字で付けない、デフォルト: {ERROR_TAG}）"
     )
     parser.add_argument(
+        "--search", default="", metavar="TEXT",
+        help="Raindrop の検索（タイトル・URL・概要など）で対象を絞り込む。"
+             "特定のブックマークだけ付け直したいときに使う（例: --retag-all --replace --search 298000bc）"
+    )
+    parser.add_argument(
         "--retry-errors", action="store_true",
         help="エラータグが付いているブックマークだけを再処理する（成功したらエラータグを外す）"
     )
@@ -508,6 +554,7 @@ def main() -> None:
                 collection_id=args.collection,
                 page=page,
                 include_tagged=args.include_tagged,
+                search_text=args.search,
             )
         except requests.exceptions.RequestException as e:
             print(f"Raindrop.io API エラー: {e}")
@@ -555,7 +602,15 @@ def main() -> None:
             print("（更新前のタグは tag-backup-*.json に保存します）")
         else:
             print(f"{len(candidates)}件のタグ付けを行い、既存タグにマージして保存します。")
-        if input("続行しますか？ (y/N): ").strip().lower() != "y":
+        print("処理が始まった後に中断したくなったら、Ctrl+C を押してください。")
+        print("保存済みの分はそのまま残り、中断した位置と、再開用の --start の値が表示されます。")
+        print("（ここで中止するには、n を入力するか、Ctrl+C を押してください）")
+        try:
+            answer = input("続行しますか？ (y/N): ")
+        except (KeyboardInterrupt, EOFError):
+            print()
+            answer = ""
+        if answer.strip().lower() != "y":
             print("中止しました。")
             return
         print()
@@ -571,6 +626,8 @@ def main() -> None:
         print("タグ付き済みを含めて、比較用のタグ生成を開始します...\n")
     else:
         print("タグなしブックマークの自動タグ付けを開始します...\n")
+    if not (args.retag_all and not args.dry_run and not args.yes):  # 確認プロンプトで案内済みでなければ
+        print("（処理中に中断するには Ctrl+C を押してください）\n")
 
     # ── 各ブックマークを処理 ──
     try:
@@ -588,15 +645,29 @@ def main() -> None:
 
             # ウェブページ取得
             page_title, description, body, problem = fetch_page_content(url)
-            effective_title = page_title or title
+            saved_title = clean_title(title, domain)
+            page_title = clean_title(page_title, domain)
 
             # ページが使えない／概要が無いときは、Raindrop が保存している概要で補う
             excerpt = (bm.get("excerpt") or "").strip()
             if problem or not description:
                 description = excerpt
 
+            # 短い本文・概要はサイト共通の文言（ログイン案内など）なので渡さない
+            if len(body) < _MIN_BODY_LEN:
+                body = ""
+            if len(description) < _MIN_DESC_LEN:
+                description = ""
+
+            # 本文も概要も使えないが、ページ自体は取得できていて、保存済みタイトルが
+            # 内容を示しているとき（JavaScript で描画されるページ等）は、タイトルだけで付ける
+            title_only = (
+                not problem and not body and not description
+                and len(saved_title) >= _MIN_TITLE_LEN
+            )
+
             # 情報が足りなければ推測でタグを作らず、スキップ（既存タグは変更しない）
-            if not is_informative(description, body):
+            if not title_only and not is_informative(description, body):
                 reason = problem or "ページの内容が少なく、保存済みの概要もない"
                 skipped_pages.append((url, reason, title))
                 n_skipped += 1
@@ -618,12 +689,15 @@ def main() -> None:
                 continue
             if problem:
                 print(f"     ℹ️ {problem}のため、保存済みの概要を使います")
+            elif title_only:
+                print("     ℹ️ ページの本文を取得できないため、保存済みのタイトルだけからタグを付けます")
 
             # Claude でタグ生成
             try:
                 tags = generate_tags(
-                    client, url, effective_title, description, body,
+                    client, url, saved_title or page_title, description, body,
                     model=args.model, vocabulary=vocabulary, domain=domain,
+                    page_title=page_title,
                 )
             except anthropic.APIError as e:
                 print(f"     ❌ Claude API エラー: {e}\n")
@@ -682,7 +756,10 @@ def main() -> None:
 
             time.sleep(args.delay)
     except KeyboardInterrupt:
-        print(f"\n中断しました。再開するには --start {args.start + total_done - 1} を指定してください（他のオプションは同じものを指定）。")
+        if args.retag_all:
+            print(f"\n中断しました。再開するには --start {args.start + total_done - 1} を指定してください（他のオプションは同じものを指定）。")
+        else:
+            print("\n中断しました。保存済みの分はそのまま残ります。再度実行すると、残りから再開します。")
 
     print("=" * 50)
     print(
@@ -699,4 +776,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n中断しました。")
+        sys.exit(130)
